@@ -115,7 +115,7 @@ def main():
     home = "/content" if os.path.isdir("/content") else os.path.expanduser("~")
     env = colab_environment()
     env.pop("OLDPWD", None)
-    # ipykernel exits if this process dies, and leaves out its notes for a terminal user.
+    # With a parent PID, ipykernel exits if orphaned to PID 1, and skips its notes for a terminal user.
     env.update(PWD=home, JPY_PARENT_PID=str(os.getpid()), COLAB_KERNEL_EVENTS=str(events_out),
                PYTHONPATH=os.pathsep.join(filter(None, [folder, env.get("PYTHONPATH")])))
     kernel = subprocess.Popen(
