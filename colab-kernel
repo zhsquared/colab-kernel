@@ -2,7 +2,8 @@
 """A Jupyter kernel whose code runs on a Google Colab session.
 
 JupyterLab starts this with a connection file. It runs ipykernel on the session's VM over the
-colab CLI's SSH, with the kernel's five ports forwarded to Unix sockets there.
+colab CLI's SSH, with the kernel's five ports forwarded to Unix sockets there, and keeps the
+session alive while the kernel runs code.
 """
 import argparse
 import json
@@ -13,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -78,6 +80,37 @@ def connect(command, request):
     return proc.wait()
 
 
+class Activity:
+    """The VM kernel's busy and idle, as remote.py passes them on."""
+
+    def __init__(self, stream):
+        self.busy = self.worked = False
+        threading.Thread(target=self.read, args=(stream,), daemon=True).start()
+
+    def read(self, stream):
+        for line in stream:
+            word = line.strip()
+            if word == "busy":
+                self.busy = self.worked = True
+            elif word == "idle":
+                self.busy = False
+
+    def since_last(self):
+        """Whether the kernel worked since the last call."""
+        worked, self.worked = self.worked or self.busy, self.busy
+        return worked
+
+
+def ping(colab, session):
+    """Runs a no-op in Colab's own kernel: Colab keeps a session alive while that kernel works."""
+    log("keeping the session alive")
+    proc = subprocess.Popen([colab, "exec", "-s", session, "--timeout", "60"],
+                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True)
+    proc.stdin.write("pass\n")
+    close(proc.stdin)
+    return proc
+
+
 def close(stream):
     try:
         stream.close()
@@ -91,6 +124,8 @@ def main():
     parser.add_argument("--session", default="colab", help="the Colab session to run on (default: colab)")
     parser.add_argument("--identity", default="~/.ssh/colab_ed25519",
                         help="the SSH key (default: ~/.ssh/colab_ed25519)")
+    parser.add_argument("--ping-every", type=float, default=300, metavar="SECONDS",
+                        help="how often to keep the session alive while the kernel works (default: 300)")
     args = parser.parse_args()
     info = json.loads(Path(args.connection_file).read_text())
     if info.get("transport", "tcp") != "tcp":
@@ -119,7 +154,9 @@ def main():
 
     # A JupyterLab that dies without shutting the kernel down leaves this process with a new parent.
     parent = int(os.environ.get("JPY_PARENT_PID", "0"))
-    beat = time.monotonic()
+    activity = Activity(proc.stdout)
+    pinger = None
+    beat = pinged = time.monotonic()
     while proc.poll() is None:
         if parent and os.getppid() != parent:
             stop.append("parent")
@@ -138,6 +175,10 @@ def main():
                 proc.stdin.flush()
             except OSError:
                 pass
+        if time.monotonic() - pinged >= args.ping_every:
+            pinged = time.monotonic()
+            if activity.since_last() and (pinger is None or pinger.poll() is not None):
+                pinger = ping(colab, args.session)
         time.sleep(1)
     sys.exit(proc.wait())
 
