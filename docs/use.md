@@ -18,7 +18,7 @@ In JupyterLab, pick **Colab** in the Launcher for a new notebook, or in **Kernel
 python3 -c 'import json, sys; nb = json.load(open(sys.argv[1])); nb["metadata"]["kernelspec"] = {"name": "colab", "display_name": "Colab", "language": "python"}; json.dump(nb, open(sys.argv[1], "w"), indent=1)' notebook.ipynb
 ```
 
-The kernel takes about six seconds to connect. Cells run in `/content` on the VM, in the environment Colab gives its own kernels (its `PYTHONPATH`, `MPLBACKEND` and package pins), and Colab's IPython extension loads as it does in Colab. Shell commands (`!pip`, `!git`) and plots work. Interrupting and restarting work as usual; a restart clears the variables and keeps the VM's files.
+The kernel takes about six seconds to connect. Cells run in `/content` on the VM, in the environment Colab gives its own kernels (its `PYTHONPATH`, `MPLBACKEND` and package pins), and the VM's IPython configuration makes the kernel Colab's own kernel class, with Colab's extensions. Only the launcher differs: to tell the two apart in a notebook, Colab's own kernel has `sys.argv[0]` ending in `colab_kernel_launcher.py`. Shell commands (`!pip`, `!git`) and plots work. Interrupting and restarting work as usual; a restart clears the variables and keeps the VM's files.
 
 ## Files
 
