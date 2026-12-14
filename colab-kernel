@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""A Jupyter kernel whose code runs on a Google Colab session.
+
+JupyterLab starts this with a connection file. It runs ipykernel on the session's VM over the
+colab CLI's SSH, with the kernel's five ports forwarded to Unix sockets there.
+"""
+import argparse
+import json
+import os
+import secrets
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PORTS = ("shell_port", "iopub_port", "stdin_port", "control_port", "hb_port")
+REMOTE = Path(__file__).resolve().with_name("remote.py")
+# The VM ends the kernel after three minutes without a beat.
+HEARTBEAT = 30
+ATTEMPTS = 3
+
+
+def log(message):
+    print(f"colab-kernel: {message}", file=sys.stderr, flush=True)
+
+
+def program(name):
+    # JupyterLab's service runs without ~/.local/bin on its PATH.
+    found = shutil.which(name) or shutil.which(name, path=str(Path.home() / ".local/bin"))
+    if not found:
+        sys.exit(f"colab-kernel: can't find {name}")
+    return found
+
+
+def check_session(colab, session):
+    # colab ssh starts a new, billed VM for a name it doesn't know, so ask first.
+    done = subprocess.run([colab, "status", "-s", session], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"colab-kernel: {(done.stderr or done.stdout).strip()} "
+                 f"Start one with: colab new -s {session} --gpu T4")
+
+
+def ssh_command(ssh, colab, session, identity, info, folder):
+    proxy = shlex.join([colab, "ssh", "--proxy-mode", "-s", session, "--identity", identity])
+    options = {
+        "IdentitiesOnly": "yes",
+        "ProxyCommand": proxy,
+        # Every session is a new VM with a new host key.
+        "StrictHostKeyChecking": "no",
+        "UserKnownHostsFile": "/dev/null",
+        "LogLevel": "ERROR",
+        "ExitOnForwardFailure": "yes",
+        "ServerAliveInterval": "30",
+        "ServerAliveCountMax": "4",
+    }
+    command = [ssh, "-F", "none", "-T", "-e", "none", "-i", identity]
+    for key, value in options.items():
+        command += ["-o", f"{key}={value}"]
+    for name in PORTS:
+        command += ["-L", f"127.0.0.1:{info[name]}:{folder}/kernel-{info[name]}"]
+    return command + ["root@colab-runtime", "exec python3 -c " + shlex.quote(REMOTE.read_text())]
+
+
+def connect(command, request):
+    """Starts SSH and the VM's half; returns SSH's exit code instead if the VM never answered."""
+    proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        proc.stdin.write(json.dumps(request) + "\n")
+        proc.stdin.flush()
+    except OSError:
+        pass
+    if proc.stdout.readline().strip() == "started":
+        return proc
+    close(proc.stdin)
+    return proc.wait()
+
+
+def close(stream):
+    try:
+        stream.close()
+    except OSError:
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description="A Jupyter kernel whose code runs on a Colab session.")
+    parser.add_argument("connection_file")
+    parser.add_argument("--session", default="colab", help="the Colab session to run on (default: colab)")
+    parser.add_argument("--identity", default="~/.ssh/colab_ed25519",
+                        help="the SSH key (default: ~/.ssh/colab_ed25519)")
+    args = parser.parse_args()
+    info = json.loads(Path(args.connection_file).read_text())
+    if info.get("transport", "tcp") != "tcp":
+        sys.exit("colab-kernel: the connection file must use tcp")
+    ssh, colab = program("ssh"), program("colab")
+    identity = os.path.expanduser(args.identity)
+    check_session(colab, args.session)
+
+    # Interrupts come as messages (the kernelspec's interrupt_mode), so SIGINT has no job here.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    stop = []
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda signum, frame: stop.append(signum))
+
+    for attempt in range(1, ATTEMPTS + 1):
+        folder = f"/tmp/colab-kernel/{secrets.token_hex(8)}"
+        request = {"folder": folder, "connection": dict(info, transport="ipc", ip=f"{folder}/kernel")}
+        proc = connect(ssh_command(ssh, colab, args.session, identity, info, folder), request)
+        if not isinstance(proc, int):
+            break
+        # 255 is SSH's own failure, such as the runtime's HTTP 429 while an old connection closes.
+        if proc != 255 or attempt == ATTEMPTS or stop:
+            sys.exit(proc)
+        log(f"SSH to session {args.session!r} failed (attempt {attempt} of {ATTEMPTS})")
+        time.sleep(5)
+
+    # A JupyterLab that dies without shutting the kernel down leaves this process with a new parent.
+    parent = int(os.environ.get("JPY_PARENT_PID", "0"))
+    beat = time.monotonic()
+    while proc.poll() is None:
+        if parent and os.getppid() != parent:
+            stop.append("parent")
+        if stop:
+            # SSH's input closing is what ends the kernel on the VM.
+            close(proc.stdin)
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+            break
+        if time.monotonic() - beat >= HEARTBEAT:
+            beat = time.monotonic()
+            try:
+                proc.stdin.write("\n")
+                proc.stdin.flush()
+            except OSError:
+                pass
+        time.sleep(1)
+    sys.exit(proc.wait())
+
+
+if __name__ == "__main__":
+    main()
