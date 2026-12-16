@@ -7,3 +7,7 @@ It's a small launcher over Google's [colab CLI](https://github.com/googlecolab/g
 - [Install](docs/install.md)
 - [Use](docs/use.md): start a session, pick the kernel, move files, stop the session, limits
 - [How it works](docs/how-it-works.md)
+
+## License
+
+MIT
